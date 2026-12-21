@@ -1,28 +1,46 @@
 # CPA Model Catalog
 
-Use new Claude and Codex models in [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) before they appear in the official catalog. This self-hosted service supplies model metadata. Your provider still controls access.
+Use new Claude and Codex models in [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) before they appear in its [official catalogs](https://github.com/router-for-me/models).
 
-## Run
+**Configure CPA once and leave this service running.** Official entries always take precedence. No manual JSON edits or URL changes are needed.
 
-From the cloned repository, start with Docker Compose. No API key is required.
+## How updates work
+
+If [models.dev](https://models.dev) lists `claude-opus-5-6` first, the service generates a temporary entry. Once CPA publishes that ID, the next successful sync replaces the entire entry with CPA’s definition, even if a local override exists.
+
+```mermaid
+flowchart TD
+  Check("Does CPA list the model?")
+  Check -->|No| Generated["Use a temporary entry"]
+  Check -->|Yes| Official["Use CPA's official entry"]
+  Generated --> URL(["CPA reads the same URL"])
+  Official --> URL
+```
+
+- **Discovery** checks models.dev every 2 minutes and CPA’s catalogs every 5 minutes.
+- **Reloads** happen every 3 hours by default in CPA v8.1.31. [Management access](#optional-management-access) triggers an immediate reload when either catalog changes.
+
+During temporary outages, the service keeps cached catalogs. Your provider still controls model access.
+
+## Run with Docker Compose
+
+Run from the cloned repository. Claude discovery works without a key.
 
 ```sh
 docker compose up -d --wait
 curl http://127.0.0.1:18317/status
 ```
 
-Compose builds the Bun service and runs it as a non-root user. To update, run `git pull --ff-only` followed by `docker compose up -d --wait --force-recreate` so the running container picks up the new binary and overrides.
+## Connect CPA once
 
-## Connect CPA
+Save these URLs in **Model catalog sources**. Leave Devin at its default.
 
-In **Model catalog sources**, save these URLs. Leave Devin at its default.
+| Setting | CPA on the host | CPA in Docker |
+| --- | --- | --- |
+| General catalog | `http://127.0.0.1:18317/models.json` | `http://catalog:3000/models.json` |
+| Codex catalog | `http://127.0.0.1:18317/codex_client_models.json` | `http://catalog:3000/codex_client_models.json` |
 
-| Setting | URL when CPA runs on the host |
-| --- | --- |
-| General catalog | `http://127.0.0.1:18317/models.json` |
-| Codex catalog | `http://127.0.0.1:18317/codex_client_models.json` |
-
-**If CPA runs in Docker**, use `http://catalog:3000` as the base URL. Join CPA’s existing network with a local `compose.override.yaml`, replacing `cpa_default` with its network name.
+**If CPA runs in Docker**, create a local `compose.override.yaml` to join its network. Replace `cpa_default` with CPA’s network name, then rerun `docker compose up -d --wait`.
 
 ```yaml
 services:
@@ -32,24 +50,29 @@ networks:
   cpa: { external: true, name: cpa_default }
 ```
 
-Run Compose again after configuration changes. Keep the endpoints on a trusted network. They are read-only and unauthenticated.
-
-## How it works
-
-- Checks [models.dev](https://models.dev) every two minutes for missing Claude models and [CPA’s catalogs](https://github.com/router-for-me/models) every five minutes.
-- Keeps the last valid data during outages. Official entries automatically replace generated ones.
-- With management access, asks CPA to query Codex using your connected accounts, checks plan eligibility, and triggers a reload when either catalog changes. Discovery tracks the stable Codex version from npm.
+Keep these unauthenticated endpoints on a trusted network.
 
 ## Optional management access
 
-Put these values in a private `.env` file, using an address reachable from the catalog container.
+Enable immediate reloads and Codex discovery with a private `.env` beside `compose.yaml`. Use a CPA address reachable from the catalog container.
 
 ```dotenv
 CPA_URL=http://cpa:8317
 CPA_MANAGEMENT_KEY=your-management-key
 ```
 
-CPA requires `management.allow-remote: true` for cross-container access. Restrict access to its management port and never commit the admin key. If CPA rejects it, correct the settings and wait for any lockout to expire before recreating the service.
+Cross-container access requires `management.allow-remote: true` in CPA. Restrict the management port and never commit the key. If CPA rejects the key, correct it and wait for any lockout to expire before restarting.
+
+Every 5 minutes, the service checks the stable Codex version on npm and queries connected accounts through CPA. It adds a model only when every active account in its plan tier confirms access.
+
+## Update the service
+
+Model updates are automatic. Run these commands for a **software upgrade**. After changing configuration, run just the second command.
+
+```sh
+git pull --ff-only
+docker compose up -d --wait --force-recreate
+```
 
 ## Run without Docker
 
