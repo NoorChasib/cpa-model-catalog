@@ -233,3 +233,40 @@ test("one incomplete or unauthorized account blocks only the affected CPA tier",
     expect(result.general["codex-plus"]).toEqual(base["codex-plus"]);
   }
 });
+
+test("all nine lookups start together with the key accepted by the credentials request", async () => {
+  let reads = 0;
+  const seen = new Set<string>();
+  const release = Promise.withResolvers<void>();
+  const credentials = Promise.withResolvers<void>();
+  const cpa = management(
+    "https://cpa.test",
+    () => "fixture-" + ++reads,
+    async (url, options) => {
+      if (url.pathname.endsWith("/credentials")) {
+        credentials.resolve();
+        return Response.json({
+          files: Array.from({ length: 9 }, (_, index) => ({
+            provider: "codex",
+            auth_index: String(index),
+            id_token: { plan_type: "plus", chatgpt_account_id: "test-" + index },
+          })),
+        });
+      }
+      if (options.headers.Authorization !== "Bearer fixture-1") return new Response(null, { status: 403 });
+      seen.add(JSON.parse(options.body!).auth_index);
+      await release.promise;
+      return Response.json({ status_code: 200, body: JSON.stringify({ models: [template] }) });
+    },
+  );
+  const pass = cpa.discover("0.179.0");
+  await credentials.promise;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const started = seen.size;
+  release.resolve();
+  const results = await pass;
+  expect(started).toBe(9);
+  expect(reads).toBe(1);
+  expect(results).toHaveLength(9);
+  expect(results.every((result) => !result.failed && result.models.length === 1)).toBe(true);
+});

@@ -47,27 +47,33 @@ export function management(
   // Retry a rejected key only after rotation or a deliberate service restart.
   let rejectedKeyHash: string | undefined;
 
-  async function call<T>(path: string, data?: object, signal = AbortSignal.timeout(40000)): Promise<T> {
+  // Read the key once per pass so every lookup uses the credential accepted
+  // by the initial credentials request, even during a key-file rotation.
+  type Call = <T>(path: string, data?: object) => Promise<T>;
+  async function session(signal: AbortSignal): Promise<Call> {
     signal.throwIfAborted();
     const key = (await readKey()).trim();
     if (!key) throw Error("Missing CPA key");
     const hash = Bun.CryptoHasher.hash("sha256", key, "hex");
     if (rejectedKeyHash === hash) throw Error("CPA authentication rejected");
-    const response = await request(new URL(path, endpoint), {
-      method: data ? "POST" : "GET",
-      redirect: "error",
-      headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-      body: data && JSON.stringify(data),
-      signal,
-    });
-    if (response.status === 401 || response.status === 403) {
-      rejectedKeyHash = hash;
-      console.warn("CPA rejected management access. Check the key and remote access settings.");
-      throw Error("CPA authentication rejected");
-    }
-    if (!response.ok) throw Error("CPA management request failed");
-    if (rejectedKeyHash !== hash) rejectedKeyHash = undefined;
-    return response.json() as Promise<T>;
+    return async function call<T>(path: string, data?: object): Promise<T> {
+      signal.throwIfAborted();
+      const response = await request(new URL(path, endpoint), {
+        method: data ? "POST" : "GET",
+        redirect: "error",
+        headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+        body: data && JSON.stringify(data),
+        signal,
+      });
+      if (response.status === 401 || response.status === 403) {
+        rejectedKeyHash = hash;
+        console.warn("CPA rejected management access. Check the key and remote access settings.");
+        throw Error("CPA authentication rejected");
+      }
+      if (!response.ok) throw Error("CPA management request failed");
+      if (rejectedKeyHash !== hash) rejectedKeyHash = undefined;
+      return response.json() as Promise<T>;
+    };
   }
 
   // Keep one confirmed result per identity and tier across version changes.
@@ -80,7 +86,7 @@ export function management(
     file: Credential,
     activeKeys: Set<string>,
     version: string,
-    signal: AbortSignal,
+    call: Call,
   ): Promise<AccountModels> {
     const plan = file.id_token?.plan_type?.toLowerCase() ?? "";
     const account = file.id_token?.chatgpt_account_id;
@@ -92,23 +98,19 @@ export function management(
     const cached = accountCache.get(cacheKey);
     const validator = cached?.version === version ? cached.etag : undefined;
     try {
-      const response = await call<UpstreamResponse>(
-        "requests/api-call",
-        {
-          auth_index: file.auth_index,
-          method: "GET",
-          url: "https://chatgpt.com/backend-api/codex/models?client_version=" + version,
-          header: {
-            Authorization: "Bearer $TOKEN$",
-            "ChatGPT-Account-ID": account,
-            "User-Agent": "codex_cli_rs/" + version,
-            originator: "codex_cli_rs",
-            Accept: "application/json",
-            ...(validator ? { "If-None-Match": validator } : {}),
-          },
+      const response = await call<UpstreamResponse>("requests/api-call", {
+        auth_index: file.auth_index,
+        method: "GET",
+        url: "https://chatgpt.com/backend-api/codex/models?client_version=" + version,
+        header: {
+          Authorization: "Bearer $TOKEN$",
+          "ChatGPT-Account-ID": account,
+          "User-Agent": "codex_cli_rs/" + version,
+          originator: "codex_cli_rs",
+          Accept: "application/json",
+          ...(validator ? { "If-None-Match": validator } : {}),
         },
-        signal,
-      );
+      });
       const expires = now() + 3 * 60 * 60 * 1000;
       if (response.status_code === 304 && validator && cached) {
         cached.expires = expires;
@@ -139,19 +141,18 @@ export function management(
     async discover(version) {
       stableVersion(version);
       // Bound the entire pass, including credentials and slow accounts.
-      const signal = AbortSignal.timeout(20000);
-      const { files } = await call<{ files: Credential[] }>("credentials", undefined, signal);
+      const call = await session(AbortSignal.timeout(20000));
+      const { files } = await call<{ files: Credential[] }>("credentials");
       const active = files.filter((f) => f.provider === "codex" && !f.disabled && f.status !== "disabled");
       const activeKeys = new Set<string>();
-      const results: AccountModels[] = [];
-      for (let i = 0; i < active.length; i += 3) {
-        const group = active.slice(i, i + 3);
-        results.push(...(await Promise.all(group.map((file) => lookup(file, activeKeys, version, signal)))));
-      }
+      // All accounts share a deadline. A slow lookup must not prevent the
+      // remaining accounts from starting before it expires.
+      const results = await Promise.all(active.map((file) => lookup(file, activeKeys, version, call)));
       for (const key of accountCache.keys()) if (!activeKeys.has(key)) accountCache.delete(key);
       return results;
     },
     async refresh() {
+      const call = await session(AbortSignal.timeout(40000));
       const result = await call<RefreshResponse>("models/refresh", {});
       if (
         result.ok !== true ||

@@ -487,3 +487,67 @@ test("temporary errors keep the last confirmed models per account through versio
   expect(e.app.status().additions.client).toEqual([]);
   expect(e.app.status().cpa.authenticationRejected).toBe(false);
 });
+
+test("a hung Plus account cannot starve a later Pro account on cold start or after expiry", async () => {
+  let now = start;
+  let reloads = 0;
+  let firstStarted = Promise.withResolvers<void>();
+  let deadline = Promise.withResolvers<void>();
+  let expired = false;
+  const attempts: string[] = [];
+  const cpa = management(
+    "https://cpa.test",
+    () => "fixture",
+    async (url, options) => {
+      if (url.pathname.endsWith("/credentials")) {
+        return Response.json({
+          files: ["a", "b", "c", "d"].map((id) => ({
+            provider: "codex",
+            auth_index: id,
+            id_token: { plan_type: id === "d" ? "pro" : "plus", chatgpt_account_id: id },
+          })),
+        });
+      }
+      if (url.pathname.endsWith("/models/refresh")) {
+        reloads++;
+        return Response.json({
+          ok: true,
+          catalogs: { catalog: { refreshed: true }, "codex-catalog": { refreshed: true } },
+        });
+      }
+      const id = JSON.parse(options.body!).auth_index;
+      if (expired) throw new DOMException("Deadline expired", "TimeoutError");
+      attempts.push(id);
+      if (id === "a") {
+        firstStarted.resolve();
+        await deadline.promise;
+        throw new DOMException("Lookup timed out", "TimeoutError");
+      }
+      const plan = id === "d" ? "pro" : "plus";
+      const model = { ...template, slug: "gpt-" + plan, available_in_plans: [plan] };
+      return Response.json({ status_code: 200, body: JSON.stringify({ models: [model] }) });
+    },
+    () => now,
+  );
+  const e = await fixture(cpa);
+  for (const offset of [0, 181]) {
+    now = start + offset * minute;
+    attempts.length = 0;
+    firstStarted = Promise.withResolvers<void>();
+    deadline = Promise.withResolvers<void>();
+    expired = false;
+    const pass = e.tick(offset);
+    await firstStarted.promise;
+    // Let ready requests start before expiring the shared deadline.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expired = true;
+    deadline.resolve();
+    await pass;
+    expect(attempts.sort()).toEqual(["a", "b", "c", "d"]);
+    expect(e.app.status().cpa.failedAccounts).toBe(1);
+    expect(e.app.status().additions["codex-pro"]).toEqual(["gpt-pro"]);
+    expect(e.app.status().additions["codex-plus"]).toBeUndefined();
+    expect(e.app.status().additions.client).toEqual(["gpt-pro"]);
+    expect(reloads).toBe(1);
+  }
+});
