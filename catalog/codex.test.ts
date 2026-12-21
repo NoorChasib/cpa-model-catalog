@@ -1,0 +1,174 @@
+import { expect, test } from "bun:test";
+import { accountModels, mergeCodex, planSection, validateClient } from "./codex.ts";
+import { management } from "./management.ts";
+
+const template = {
+  slug: "gpt-example",
+  visibility: "list",
+  available_in_plans: ["promax", "plus"],
+  display_name: "Example",
+  description: "Demo",
+  base_instructions: "Template",
+  minimal_client_version: "0.178.0",
+  context_window: 100000,
+  max_context_window: 200000,
+  priority: 1,
+  default_reasoning_level: "medium",
+  supports_search_tool: true,
+  supports_reasoning_effort_updates: true,
+  input_modalities: ["text", "image"],
+  supported_reasoning_levels: [{ effort: "medium" }, { effort: "ultra" }, { effort: "persistent" }],
+};
+const base = {
+  "codex-pro": [{ id: "official" }],
+  "codex-free": [{ id: "free" }],
+  "codex-plus": [{ id: "plus" }],
+};
+const client = { models: [{ ...template, slug: "official" }] };
+const pro = { plan: "promax", models: accountModels({ models: [template] }, "promax") };
+
+test("a verified discovery adds a client template and only the observed CPA tier", () => {
+  const result = mergeCodex(base, client, [pro]);
+  expect(result.additions).toEqual({ "codex-pro": ["gpt-example"] });
+  expect(result.client.models[1]).toEqual(template);
+  expect(result.general["codex-free"]).toEqual(base["codex-free"]);
+  expect(result.general["codex-plus"]).toEqual(base["codex-plus"]);
+  expect(result.general["codex-pro"][1]).toMatchObject({
+    id: "gpt-example",
+    context_length: 100000,
+    native_capabilities: { web_search: true },
+    thinking: { levels: ["medium"], modes: ["ultra", "persistent"] },
+    support_configuration_update: true,
+  });
+  expect(JSON.stringify(result.general)).not.toContain("base_instructions");
+  expect(result.general["codex-pro"][1].max_completion_tokens).toBeUndefined();
+  expect(planSection("go")).toBe("codex-team");
+  expect(planSection("business")).toBe("codex-team");
+  expect(planSection("new-plan")).toBeNull();
+});
+
+test("requires explicit plan and visibility, excludes restricted models and strips wrapper fields", () => {
+  for (const patch of [
+    { visibility: "hide" },
+    { available_in_plans: null },
+    { available_in_plans: ["free"] },
+    { allow_only_chatgpt_workspace_executor: true },
+    { allow_only_codex_cloud_agent_orchestrator: true },
+  ]) {
+    expect(accountModels({ models: [{ ...template, ...patch }] }, "promax")).toEqual([]);
+  }
+  expect(
+    accountModels({ models: [{ ...template, account_id: "secret", token: "secret" }] }, "promax"),
+  ).toEqual([template]);
+  expect(mergeCodex(base, client, []).general).toEqual(base);
+});
+
+test("intersection across accounts prevents rolling out an unverified ID to a shared tier", () => {
+  for (const plan of ["pro", "promax", "unrecognized"]) {
+    const result = mergeCodex(base, client, [pro, { plan, models: [] }]);
+    expect(result.general).toEqual(base);
+    expect(result.client).toEqual(client);
+  }
+  const separate = mergeCodex(base, client, [pro, { plan: "plus", models: [] }]);
+  expect(separate.general["codex-pro"]).toHaveLength(2);
+});
+
+test("CPA wins independently for the client slug and the tier entry", () => {
+  const published = { models: [...client.models, { ...template, description: "Upstream" }] };
+  const full = { ...base, "codex-pro": [{ id: template.slug, description: "Official" }] };
+  const result = mergeCodex(full, published, [pro]);
+  expect(result.client).toEqual(published);
+  expect(result.general).toEqual(full);
+  expect(mergeCodex(base, published, [pro]).general["codex-pro"].at(-1)!.description).toBe("Upstream");
+  expect(mergeCodex(base, { models: [{ ...template, visibility: "hide" }] }, [pro]).general).toEqual(base);
+});
+
+test("rejects invalid CPA templates, duplicate slugs and invalid reasoning levels", () => {
+  expect(validateClient(client)).toBe(client);
+  for (const patch of [
+    { base_instructions: " " },
+    { max_context_window: 50000 },
+    { priority: -1 },
+    { default_reasoning_level: "other" },
+    { supported_reasoning_levels: [{ effort: "a" }, { effort: "a" }] },
+    { supports_reasoning_effort_updates: "false" },
+  ]) {
+    expect(() => validateClient({ models: [{ ...template, ...patch }] })).toThrow();
+  }
+  expect(() => validateClient({ models: [template, template] })).toThrow();
+  expect(() => validateClient({ models: [] })).toThrow();
+});
+
+test("uses only CPA token substitution for discovery and scopes validators to the current account", async () => {
+  let calls = 0,
+    current = "a";
+  const cpa = management(
+    "http://cpa:8317",
+    () => "test-key",
+    async (url, options) => {
+      expect(url.origin).toBe("http://cpa:8317");
+      expect(options.headers.Authorization).toBe("Bearer test-key");
+      expect(options.redirect).toBe("error");
+      if (url.pathname.endsWith("/credentials")) {
+        return Response.json({
+          files: [
+            { provider: "claude" },
+            { provider: "codex", disabled: true },
+            {
+              provider: "codex",
+              auth_index: "index",
+              id_token: { plan_type: "promax", chatgpt_account_id: current },
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/models/refresh")) {
+        return Response.json({
+          ok: true,
+          catalogs: { catalog: { refreshed: true }, "codex-catalog": { refreshed: true } },
+        });
+      }
+      const body = JSON.parse(options.body!);
+      const version = calls === 3 ? "0.180.0" : "0.179.0";
+      expect(body.url).toBe("https://chatgpt.com/backend-api/codex/models?client_version=" + version);
+      expect(body.header["User-Agent"]).toBe("codex_cli_rs/" + version);
+      expect(body.header.Authorization).toBe("Bearer $TOKEN$");
+      expect(body.header["ChatGPT-Account-ID"]).toBe(current);
+      expect(body.auth_index).toBe("index");
+      expect(options.body).not.toContain("test-key");
+      calls++;
+      if (calls === 2) {
+        expect(body.header["If-None-Match"]).toBe("v1");
+        return Response.json({ status_code: 304 });
+      }
+      expect(body.header["If-None-Match"]).toBeUndefined();
+      return Response.json({
+        status_code: 200,
+        header: { Etag: ["v1"] },
+        body: JSON.stringify({ models: [template] }),
+      });
+    },
+  );
+  expect(await cpa.discover("0.179.0")).toEqual([pro]);
+  expect(await cpa.discover("0.179.0")).toEqual([pro]);
+  current = "b";
+  expect(await cpa.discover("0.179.0")).toEqual([pro]);
+  expect(await cpa.discover("0.180.0")).toEqual([pro]);
+  expect(calls).toBe(4);
+  await cpa.refresh();
+});
+
+test("incomplete refresh and upstream errors never count as success", async () => {
+  const cpa = management(
+    "http://cpa",
+    () => "test-key",
+    async () => Response.json({ ok: true }),
+  );
+  await expect(cpa.refresh()).rejects.toThrow();
+  await expect(cpa.discover("0.179.0")).rejects.toThrow();
+});
+
+test("a conflicting CPA plan restriction wins over account discovery", () => {
+  const restricted = { models: [{ ...template, available_in_plans: ["plus"] }] };
+  expect(mergeCodex(base, restricted, [pro]).general).toEqual(base);
+});

@@ -1,0 +1,6 @@
+{
+  "claude": [
+    { "id": "claude-opus-5-6", "native_capabilities": { "web_search": true }, "thinking": { "zero_allowed": false, "dynamic_allowed": true } },
+    { "id": "claude-sonnet-5-6", "native_capabilities": { "web_search": true }, "thinking": { "zero_allowed": false, "dynamic_allowed": true } }
+  ]
+}

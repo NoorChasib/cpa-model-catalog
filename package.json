@@ -1,0 +1,17 @@
+{
+  "name": "cpa-model-catalog",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "scripts": {
+    "build": "bun catalog/build.ts",
+    "start": "bun catalog/server.ts",
+    "typecheck": "bun check",
+    "test": "bun test catalog"
+  },
+  "devDependencies": {
+    "@types/bun": "1.5.0"
+  },
+  "description": "A self-hosted model catalog for CLIProxyAPI with Claude and Codex discovery."
+}

@@ -1,0 +1,46 @@
+services:
+  build:
+    image: oven/bun:1.5.0-slim
+    working_dir: /src
+    command: ["bun", "build.ts"]
+    environment:
+      BUILD_DIR: /out
+    volumes:
+      - ./catalog:/src:ro
+      - binary:/out
+    restart: "no"
+
+  catalog:
+    image: gcr.io/distroless/base-debian13:nonroot
+    depends_on:
+      build:
+        condition: service_completed_successfully
+    entrypoint: ["/app/catalog"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${CATALOG_BIND:-127.0.0.1}:${CATALOG_PORT:-18317}:3000"
+    volumes:
+      - binary:/app:ro
+      - cache:/home/nonroot
+      - ./catalog/overrides.json:/config/overrides.json:ro
+    environment:
+      CATALOG_HOST: 0.0.0.0
+      DATA_DIR: /home/nonroot/data
+      OVERRIDES_PATH: /config/overrides.json
+      CPA_URL: ${CPA_URL:-}
+      CPA_MANAGEMENT_KEY: ${CPA_MANAGEMENT_KEY:-}
+    healthcheck:
+      test: ["CMD", "/app/catalog", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+      start_interval: 2s
+
+volumes:
+  binary:
+  cache:
