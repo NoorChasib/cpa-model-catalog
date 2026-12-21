@@ -31,6 +31,7 @@ export function management(
   url: string,
   readKey: () => Promise<string> | string,
   request: ManagementRequest = fetch,
+  now: () => number = Date.now,
 ): CPA {
   const endpoint = new URL(url);
   if (
@@ -46,7 +47,8 @@ export function management(
   // Retry a rejected key only after rotation or a deliberate service restart.
   let rejectedKeyHash: string | undefined;
 
-  async function call<T>(path: string, data?: object): Promise<T> {
+  async function call<T>(path: string, data?: object, signal = AbortSignal.timeout(40000)): Promise<T> {
+    signal.throwIfAborted();
     const key = (await readKey()).trim();
     if (!key) throw Error("Missing CPA key");
     const hash = Bun.CryptoHasher.hash("sha256", key, "hex");
@@ -56,7 +58,7 @@ export function management(
       redirect: "error",
       headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
       body: data && JSON.stringify(data),
-      signal: AbortSignal.timeout(40000),
+      signal,
     });
     if (response.status === 401 || response.status === 403) {
       rejectedKeyHash = hash;
@@ -64,38 +66,70 @@ export function management(
       throw Error("CPA authentication rejected");
     }
     if (!response.ok) throw Error("CPA management request failed");
-    rejectedKeyHash = undefined;
+    if (rejectedKeyHash !== hash) rejectedKeyHash = undefined;
     return response.json() as Promise<T>;
   }
 
-  const accountCache = new Map<string, { etag?: string; result: AccountModels }>();
-  async function lookup(file: Credential, activeKeys: Set<string>, version: string): Promise<AccountModels> {
+  // Keep one confirmed result per identity and tier across version changes.
+  // HTTP validators, unlike evidence of plan eligibility, belong to a specific version.
+  const accountCache = new Map<
+    string,
+    { version: string; etag?: string; result: AccountModels; expires: number }
+  >();
+  async function lookup(
+    file: Credential,
+    activeKeys: Set<string>,
+    version: string,
+    signal: AbortSignal,
+  ): Promise<AccountModels> {
     const plan = file.id_token?.plan_type?.toLowerCase() ?? "";
     const account = file.id_token?.chatgpt_account_id;
     if (!planSection(plan)) return { plan, models: [] };
-    if (!file.auth_index || !account) throw Error("Missing account metadata");
-    const cacheKey = [file.auth_index, account, plan, version].join(":");
+    const unavailable: AccountModels = { plan, models: [], failed: true };
+    if (!file.auth_index || !account) return unavailable;
+    const cacheKey = JSON.stringify([file.auth_index, account, plan]);
     activeKeys.add(cacheKey);
     const cached = accountCache.get(cacheKey);
-    const response = await call<UpstreamResponse>("requests/api-call", {
-      auth_index: file.auth_index,
-      method: "GET",
-      url: "https://chatgpt.com/backend-api/codex/models?client_version=" + version,
-      header: {
-        Authorization: "Bearer $TOKEN$",
-        "ChatGPT-Account-ID": account,
-        "User-Agent": "codex_cli_rs/" + version,
-        originator: "codex_cli_rs",
-        Accept: "application/json",
-        ...(cached?.etag ? { "If-None-Match": cached.etag } : {}),
-      },
-    });
-    if (response.status_code === 304 && cached) return cached.result;
-    if (response.status_code !== 200) throw Error("Codex discovery failed");
-    const result = { plan, models: accountModels(JSON.parse(response.body), plan) };
-    const etag = response.header?.Etag?.[0] || response.header?.ETag?.[0];
-    accountCache.set(cacheKey, { etag, result });
-    return result;
+    const validator = cached?.version === version ? cached.etag : undefined;
+    try {
+      const response = await call<UpstreamResponse>(
+        "requests/api-call",
+        {
+          auth_index: file.auth_index,
+          method: "GET",
+          url: "https://chatgpt.com/backend-api/codex/models?client_version=" + version,
+          header: {
+            Authorization: "Bearer $TOKEN$",
+            "ChatGPT-Account-ID": account,
+            "User-Agent": "codex_cli_rs/" + version,
+            originator: "codex_cli_rs",
+            Accept: "application/json",
+            ...(validator ? { "If-None-Match": validator } : {}),
+          },
+        },
+        signal,
+      );
+      const expires = now() + 3 * 60 * 60 * 1000;
+      if (response.status_code === 304 && validator && cached) {
+        cached.expires = expires;
+        return cached.result;
+      }
+      if (response.status_code === 401 || response.status_code === 403) {
+        accountCache.delete(cacheKey);
+        return unavailable;
+      }
+      if (response.status_code !== 200) throw Error("Codex discovery failed");
+      const result = { plan, models: accountModels(JSON.parse(response.body), plan) };
+      const etag = response.header?.Etag?.[0] || response.header?.ETag?.[0];
+      accountCache.set(cacheKey, { version, etag, result, expires });
+      return result;
+    } catch (error) {
+      if (rejectedKeyHash) throw error;
+      if (cached && now() < cached.expires)
+        return { ...cached.result, failed: true, staleUntil: cached.expires };
+      accountCache.delete(cacheKey);
+      return unavailable;
+    }
   }
 
   return {
@@ -104,19 +138,15 @@ export function management(
     },
     async discover(version) {
       stableVersion(version);
-      const { files } = await call<{ files: Credential[] }>("credentials");
+      // Bound the entire pass, including credentials and slow accounts.
+      const signal = AbortSignal.timeout(20000);
+      const { files } = await call<{ files: Credential[] }>("credentials", undefined, signal);
       const active = files.filter((f) => f.provider === "codex" && !f.disabled && f.status !== "disabled");
       const activeKeys = new Set<string>();
       const results: AccountModels[] = [];
-      for (const file of active) {
-        try {
-          results.push(await lookup(file, activeKeys, version));
-        } catch (error) {
-          if (rejectedKeyHash) throw error;
-          // Empty evidence blocks only this shared tier. Do not grant the
-          // failing account every model reported by its healthy peers.
-          results.push({ plan: file.id_token?.plan_type?.toLowerCase() ?? "", models: [], failed: true });
-        }
+      for (let i = 0; i < active.length; i += 3) {
+        const group = active.slice(i, i + 3);
+        results.push(...(await Promise.all(group.map((file) => lookup(file, activeKeys, version, signal)))));
       }
       for (const key of accountCache.keys()) if (!activeKeys.has(key)) accountCache.delete(key);
       return results;

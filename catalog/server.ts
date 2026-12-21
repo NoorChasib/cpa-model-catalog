@@ -46,6 +46,7 @@ export class CatalogService {
   buildFailed = false;
   workingVersion = initialVersion;
   versionFallback = false;
+  staleExpiry = Infinity;
 
   constructor({ dir, overridesPath, cpa, request = fetch }: ServiceOptions) {
     this.dir = dir;
@@ -154,7 +155,13 @@ export class CatalogService {
         new Set(webSearch.cache?.data),
       );
     const evidence =
-      accounts?.cache && now - (accounts.lastSuccess ?? 0) < 3 * 60 * minute ? accounts.cache.data : [];
+      accounts?.cache?.data.map((account) => {
+        if (account.staleUntil !== undefined && account.staleUntil <= now) return { ...account, models: [] };
+        return account;
+      }) ?? [];
+    this.staleExpiry = Math.min(
+      ...evidence.map((entry) => (entry.staleUntil && entry.staleUntil > now ? entry.staleUntil : Infinity)),
+    );
     // A fresh installation can serve either public catalog independently.
     // A new subscription model always needs both halves to pass validation.
     const merged =
@@ -188,24 +195,43 @@ export class CatalogService {
     this.buildFailed = false;
   }
 
+  private async publishChanges(now: number) {
+    if (!this.dirty) return;
+    try {
+      await this.rebuild(now);
+    } catch {
+      this.buildFailed = true;
+      console.warn("Catalog generation failed. Keeping the last valid publication.");
+    }
+  }
+
+  private async checkAccounts(now: number) {
+    const { accounts, codexVersion } = this.sources;
+    if (!accounts || !codexVersion) return false;
+    if (await codexVersion.check(now)) accounts.next = 0;
+    return accounts.check(now);
+  }
+
   async tick(now = Date.now()) {
-    const { anthropic, webSearch, accounts, codexVersion } = this.sources;
+    const { anthropic, webSearch, accounts } = this.sources;
     const previous = anthropic.cache?.data.anthropic.models;
-    const checks = await Promise.all([
+    const publicChecks = Promise.all([
       this.sources.upstream.check(now),
       this.sources.codex.check(now),
       anthropic.check(now),
       this.sources.overrides.check(now),
-      (async () => {
-        if (!accounts || !codexVersion) return false;
-        if (await codexVersion.check(now)) accounts.next = 0;
-        return accounts.check(now);
-      })(),
     ]);
+    const discovery = this.checkAccounts(now);
+    const checks = await publicChecks;
     const current = anthropic.cache?.data.anthropic.models;
     if (current && current !== previous && Object.keys(current).some((id) => !previous?.[id]))
       webSearch.next = 0;
     if ((await webSearch.check(now)) || checks.some(Boolean)) this.dirty = true;
+
+    // Serve public data on a cold start even if account discovery is stalled.
+    // Wait for both paths before deciding whether CPA needs a notification.
+    if (!this.outputs[generalFile] && accounts && !accounts.cache) await this.publishChanges(now);
+    if ((await discovery) || now >= this.staleExpiry) this.dirty = true;
     if (
       accounts?.state === "error" &&
       accounts.cache &&
@@ -214,14 +240,7 @@ export class CatalogService {
       accounts.cache = undefined;
       this.dirty = true;
     }
-    if (this.dirty) {
-      try {
-        await this.rebuild(now);
-      } catch {
-        this.buildFailed = true;
-        console.warn("Catalog generation failed. Keeping the last valid publication.");
-      }
-    }
+    await this.publishChanges(now);
     if (this.cpa && !this.cpa.authenticationRejected && this.pending && now >= this.retryAt) {
       try {
         await this.cpa.refresh();
@@ -333,6 +352,7 @@ async function main() {
     }
     const next = Math.min(
       ...Object.values(app.sources).map((source) => source.next),
+      app.staleExpiry,
       app.pending && !app.cpa?.authenticationRejected && app.retryAt ? app.retryAt : Infinity,
     );
     setTimeout(run, Math.max(1000, next - Date.now()));

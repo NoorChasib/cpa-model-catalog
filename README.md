@@ -49,7 +49,7 @@ CPA_URL=http://cpa:8317
 CPA_MANAGEMENT_KEY=your-management-key
 ```
 
-CPA requires `management.allow-remote: true` for cross-container access. Restrict access to its management port and never commit the admin key. If CPA rejects it, correct the settings and recreate the service.
+CPA requires `management.allow-remote: true` for cross-container access. Restrict access to its management port and never commit the admin key. If CPA rejects it, correct the settings and wait for any lockout to expire before recreating the service.
 
 ## Run without Docker
 

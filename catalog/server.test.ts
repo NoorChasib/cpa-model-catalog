@@ -390,3 +390,100 @@ test("an account failure is reported as degraded without exposing the account", 
   expect(await e.get("health").json()).toMatchObject({ degraded: true });
   expect(await e.get("status").text()).not.toContain("promax");
 });
+
+test("public catalogs are served while account discovery is still waiting", async () => {
+  const result = Promise.withResolvers<AccountModels[]>();
+  let reloads = 0;
+  const e = await fixture({
+    discover: () => result.promise,
+    async refresh() {
+      reloads++;
+    },
+  });
+  const pending = e.tick(0);
+  try {
+    const deadline = Date.now() + 2000;
+    while (!e.app.status().codexReady && Date.now() < deadline) await Bun.sleep(10);
+    expect(e.get("models.json").status).toBe(200);
+    expect(e.get("codex_client_models.json").status).toBe(200);
+    expect(reloads).toBe(0);
+  } finally {
+    result.resolve([{ plan: "plus", models: [{ ...template, slug: "gpt-new" }] }]);
+    await pending;
+  }
+  expect(e.app.status().additions.client).toEqual(["gpt-new"]);
+  expect(reloads).toBe(1);
+});
+
+test("temporary errors keep the last confirmed models per account through version changes", async () => {
+  let now = start,
+    reloads = 0,
+    result = 200,
+    credentialsDown = false;
+  const cpa = management(
+    "https://cpa.test",
+    () => "fixture",
+    async (url, options) => {
+      if (url.pathname.endsWith("/credentials")) {
+        if (credentialsDown) return new Response(null, { status: 503 });
+        return Response.json({
+          files: ["one", "two"].map((id) => ({
+            provider: "codex",
+            auth_index: id,
+            id_token: { plan_type: "plus", chatgpt_account_id: id },
+          })),
+        });
+      }
+      if (url.pathname.endsWith("/models/refresh")) {
+        reloads++;
+        return Response.json({
+          ok: true,
+          catalogs: { catalog: { refreshed: true }, "codex-catalog": { refreshed: true } },
+        });
+      }
+      const req = JSON.parse(options.body!);
+      if (req.auth_index === "two" && result !== 200) return Response.json({ status_code: result });
+      return Response.json({
+        status_code: 200,
+        header: { Etag: ["model-list"] },
+        body: JSON.stringify({ models: [{ ...template, slug: "gpt-available" }] }),
+      });
+    },
+    () => now,
+  );
+  const e = await fixture(cpa);
+  async function tick(offset: number) {
+    now = start + offset * minute;
+    await e.tick(offset);
+  }
+  await tick(0);
+  expect(e.app.status().additions.client).toEqual(["gpt-available"]);
+  result = 503;
+  e.replies.latest = { name: "@openai/codex", version: "0.187.0" };
+  await tick(5);
+  expect(e.app.status().codexVersion?.active).toBe("0.187.0");
+  expect(e.app.status().cpa.failedAccounts).toBe(1);
+  expect(e.app.status().additions["codex-plus"]).toEqual(["gpt-available"]);
+  expect(e.app.status().additions.client).toEqual(["gpt-available"]);
+  expect(reloads).toBe(1);
+  result = 200;
+  await tick(10);
+  expect(e.app.status().cpa.failedAccounts).toBe(0);
+  expect(reloads).toBe(1);
+  result = 429;
+  await tick(15);
+  await tick(189);
+  expect(e.app.status().additions.client).toEqual(["gpt-available"]);
+  credentialsDown = true;
+  await tick(190);
+  expect(e.app.status().additions.client).toEqual([]);
+  expect(reloads).toBe(2);
+  credentialsDown = false;
+  result = 200;
+  await tick(195);
+  expect(e.app.status().additions.client).toEqual(["gpt-available"]);
+  result = 401;
+  await tick(200);
+  expect(e.app.status().additions.client).toEqual([]);
+  expect(e.app.status().cpa.authenticationRejected).toBe(false);
+});
