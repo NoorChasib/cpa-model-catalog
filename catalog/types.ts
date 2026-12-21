@@ -51,8 +51,9 @@ export interface ClientTemplate {
 }
 
 export type ClientCatalog = { models: ClientTemplate[] };
-export type AccountModels = { plan: string; models: ClientTemplate[] };
+export type AccountModels = { plan: string; models: ClientTemplate[]; failed?: boolean };
 export interface CPA {
+  readonly authenticationRejected?: boolean;
   discover(version: string): Promise<AccountModels[]>;
   refresh(): Promise<void>;
 }

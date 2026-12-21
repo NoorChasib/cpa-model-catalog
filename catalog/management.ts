@@ -33,20 +33,38 @@ export function management(
   request: ManagementRequest = fetch,
 ): CPA {
   const endpoint = new URL(url);
-  if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password)
+  if (
+    !["http:", "https:"].includes(endpoint.protocol) ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash
+  )
     throw Error("Invalid CPA URL");
+  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + "/v8/management/";
+  // CPA counts consecutive failures even when attempts are spaced far apart.
+  // Retry a rejected key only after rotation or a deliberate service restart.
+  let rejectedKeyHash: string | undefined;
 
   async function call<T>(path: string, data?: object): Promise<T> {
     const key = (await readKey()).trim();
     if (!key) throw Error("Missing CPA key");
-    const response = await request(new URL("/v8/management/" + path, endpoint), {
+    const hash = Bun.CryptoHasher.hash("sha256", key, "hex");
+    if (rejectedKeyHash === hash) throw Error("CPA authentication rejected");
+    const response = await request(new URL(path, endpoint), {
       method: data ? "POST" : "GET",
       redirect: "error",
       headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
       body: data && JSON.stringify(data),
       signal: AbortSignal.timeout(40000),
     });
+    if (response.status === 401 || response.status === 403) {
+      rejectedKeyHash = hash;
+      console.warn("CPA rejected management access. Check the key and remote access settings.");
+      throw Error("CPA authentication rejected");
+    }
     if (!response.ok) throw Error("CPA management request failed");
+    rejectedKeyHash = undefined;
     return response.json() as Promise<T>;
   }
 
@@ -81,12 +99,25 @@ export function management(
   }
 
   return {
+    get authenticationRejected() {
+      return rejectedKeyHash !== undefined;
+    },
     async discover(version) {
       stableVersion(version);
       const { files } = await call<{ files: Credential[] }>("credentials");
       const active = files.filter((f) => f.provider === "codex" && !f.disabled && f.status !== "disabled");
       const activeKeys = new Set<string>();
-      const results = await Promise.all(active.map((file) => lookup(file, activeKeys, version)));
+      const results: AccountModels[] = [];
+      for (const file of active) {
+        try {
+          results.push(await lookup(file, activeKeys, version));
+        } catch (error) {
+          if (rejectedKeyHash) throw error;
+          // Empty evidence blocks only this shared tier. Do not grant the
+          // failing account every model reported by its healthy peers.
+          results.push({ plan: file.id_token?.plan_type?.toLowerCase() ?? "", models: [], failed: true });
+        }
+      }
       for (const key of accountCache.keys()) if (!activeKeys.has(key)) accountCache.delete(key);
       return results;
     },

@@ -65,12 +65,18 @@ export class CatalogService {
     try {
       const data = await cpa.discover(version);
       // Only promote a release after a real account lookup succeeds.
-      if (data.some((entry) => planSection(entry.plan))) {
+      if (
+        data.some((entry) => entry.failed) &&
+        !data.some((entry) => !entry.failed && planSection(entry.plan))
+      )
+        throw Error("Codex discovery failed for the new client version");
+      if (data.some((entry) => !entry.failed && planSection(entry.plan))) {
         await atomicWrite(this.dir + "/codex-version", version);
         this.workingVersion = version;
       }
       return data;
-    } catch {
+    } catch (error) {
+      if (cpa.authenticationRejected) throw error;
       this.versionFallback = true;
       console.warn("Codex discovery failed with the new release. Retaining the previous version.");
       return cpa.discover(this.workingVersion);
@@ -216,14 +222,14 @@ export class CatalogService {
         console.warn("Catalog generation failed. Keeping the last valid publication.");
       }
     }
-    if (this.cpa && this.pending && now >= this.retryAt) {
+    if (this.cpa && !this.cpa.authenticationRejected && this.pending && now >= this.retryAt) {
       try {
         await this.cpa.refresh();
         this.receipt = { version: this.revision, time: now };
         await this.saveState();
       } catch {
         this.retryAt = now + minute;
-        console.warn("CPA refresh failed. Retrying in one minute.");
+        if (!this.cpa.authenticationRejected) console.warn("CPA refresh failed. Retrying in one minute.");
       }
     }
   }
@@ -246,7 +252,13 @@ export class CatalogService {
       ),
       counts: this.counts,
       additions: this.additions,
-      cpa: { enabled: !!this.cpa, refreshPending: this.pending, lastRefresh: iso(this.receipt.time) },
+      cpa: {
+        enabled: !!this.cpa,
+        authenticationRejected: !!this.cpa?.authenticationRejected,
+        failedAccounts: this.sources.accounts?.cache?.data.filter((account) => account.failed).length ?? 0,
+        refreshPending: this.pending,
+        lastRefresh: iso(this.receipt.time),
+      },
     };
   }
 
@@ -266,6 +278,8 @@ export class CatalogService {
               lastSuccess: status.sources.upstream.lastSuccess,
               degraded:
                 status.generationFailed ||
+                status.cpa.authenticationRejected ||
+                status.cpa.failedAccounts > 0 ||
                 !!status.codexVersion?.fallback ||
                 Object.values(status.sources).some((s) => s.state === "error"),
             };
@@ -319,7 +333,7 @@ async function main() {
     }
     const next = Math.min(
       ...Object.values(app.sources).map((source) => source.next),
-      app.pending && app.retryAt ? app.retryAt : Infinity,
+      app.pending && !app.cpa?.authenticationRejected && app.retryAt ? app.retryAt : Infinity,
     );
     setTimeout(run, Math.max(1000, next - Date.now()));
   }

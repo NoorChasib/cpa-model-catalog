@@ -26,11 +26,10 @@ services:
     volumes:
       - binary:/app:ro
       - cache:/home/nonroot
-      - ./catalog/overrides.json:/config/overrides.json:ro
     environment:
       CATALOG_HOST: 0.0.0.0
       DATA_DIR: /home/nonroot/data
-      OVERRIDES_PATH: /config/overrides.json
+      OVERRIDES_PATH: /app/overrides.json
       CPA_URL: ${CPA_URL:-}
       CPA_MANAGEMENT_KEY: ${CPA_MANAGEMENT_KEY:-}
     healthcheck:

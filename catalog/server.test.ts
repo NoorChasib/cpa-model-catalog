@@ -3,10 +3,11 @@ import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CatalogService } from "./server.ts";
+import { management } from "./management.ts";
 import { minute } from "./sources.ts";
 import { sampleCatalog } from "./fixtures.ts";
 
-import type { AccountModels, Catalog, ClaudeSource, ClientCatalog, PublicRequest } from "./types.ts";
+import type { CPA, AccountModels, Catalog, ClaudeSource, ClientCatalog, PublicRequest } from "./types.ts";
 import { initialVersion, parseRelease, stableVersion } from "./version.ts";
 const dirs: string[] = [];
 const start = Date.UTC(2026, 11, 1);
@@ -38,7 +39,7 @@ interface Replies {
   latest: { name: string; version: string } | null;
 }
 
-async function fixture() {
+async function fixture(customCPA?: CPA) {
   const dir = await mkdtemp(join(tmpdir(), "catalog-"));
   dirs.push(dir);
   const overridesPath = dir + "/overrides.json";
@@ -63,7 +64,7 @@ async function fixture() {
     overridesPath,
     app: new CatalogService({ dir, overridesPath }),
     async restart() {
-      this.app = new CatalogService({ dir, overridesPath, cpa, request });
+      this.app = new CatalogService({ dir, overridesPath, cpa: customCPA ?? cpa, request });
       await this.app.restore();
     },
     tick(offset: number) {
@@ -349,4 +350,43 @@ test("no CPA credentials means no version or account lookup", async () => {
   await app.tick(start);
   expect(seen.some((url) => url.includes("npmjs.org"))).toBe(false);
   expect(app.status().codexVersion).toBeNull();
+});
+
+test("management rejection suppresses version fallback and refresh while public checks continue", async () => {
+  let calls = 0;
+  let key = "old";
+  const cpa = management(
+    "https://example.test",
+    () => key,
+    async (url, options) => {
+      calls++;
+      if (options.headers.Authorization === "Bearer old") return new Response(null, { status: 401 });
+      if (url.pathname.endsWith("/credentials")) return Response.json({ files: [] });
+      return Response.json({
+        ok: true,
+        catalogs: { catalog: { refreshed: true }, "codex-catalog": { refreshed: true } },
+      });
+    },
+  );
+  const e = await fixture(cpa);
+  e.replies.latest = { name: "@openai/codex", version: "0.199.0" };
+  for (let i = 0; i <= 30; i++) await e.tick(i);
+  expect(calls).toBe(1);
+  expect(e.app.status().cpa).toMatchObject({ authenticationRejected: true, refreshPending: true });
+  expect(e.app.status().codexVersion?.fallback).toBe(false);
+  expect(e.app.status().ready).toBe(true);
+  expect(e.app.status().sources.anthropic.state).toBe("not_modified");
+  key = "new";
+  await e.tick(31);
+  expect(calls).toBe(3);
+  expect(e.app.status().cpa).toMatchObject({ authenticationRejected: false, refreshPending: false });
+});
+
+test("an account failure is reported as degraded without exposing the account", async () => {
+  const e = await fixture();
+  e.accounts = [{ plan: "promax", models: [], failed: true }];
+  await e.tick(0);
+  expect(e.app.status().cpa.failedAccounts).toBe(1);
+  expect(await e.get("health").json()).toMatchObject({ degraded: true });
+  expect(await e.get("status").text()).not.toContain("promax");
 });

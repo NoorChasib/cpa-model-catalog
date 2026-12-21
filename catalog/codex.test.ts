@@ -172,3 +172,64 @@ test("a conflicting CPA plan restriction wins over account discovery", () => {
   const restricted = { models: [{ ...template, available_in_plans: ["plus"] }] };
   expect(mergeCodex(base, restricted, [pro]).general).toEqual(base);
 });
+
+test("prefix paths survive and a rejected management key is not sent again until rotation", async () => {
+  for (const code of [401, 403]) {
+    let calls = 0;
+    let key = "rejected";
+    const cpa = management(
+      "https://proxy.test/cpa",
+      () => key,
+      async (url, options) => {
+        calls++;
+        expect(url.pathname).toBe("/cpa/v8/management/credentials");
+        if (options.headers.Authorization === "Bearer rejected") return new Response(null, { status: code });
+        return Response.json({ files: [] });
+      },
+    );
+    await expect(cpa.discover("0.181.0")).rejects.toThrow();
+    expect(cpa.authenticationRejected).toBe(true);
+    for (let i = 0; i < 30; i++) {
+      await expect(cpa.discover("0.179.0")).rejects.toThrow();
+      await expect(cpa.refresh()).rejects.toThrow();
+    }
+    expect(calls).toBe(1);
+    key = "rotated";
+    expect(await cpa.discover("0.181.0")).toEqual([]);
+    expect(calls).toBe(2);
+    expect(cpa.authenticationRejected).toBe(false);
+  }
+});
+
+test("one incomplete or unauthorized account blocks only the affected CPA tier", async () => {
+  for (const missingId of [true, false]) {
+    const cpa = management(
+      "https://proxy.test/cpa/",
+      () => "key",
+      async (url, options) => {
+        const accounts = ["promax", "plus", "plus"];
+        if (url.pathname === "/cpa/v8/management/credentials")
+          return Response.json({
+            files: accounts.map((plan, i) => ({
+              provider: "codex",
+              auth_index: String(i),
+              id_token: {
+                plan_type: plan,
+                chatgpt_account_id: missingId && i === 1 ? undefined : "account-" + i,
+              },
+            })),
+          });
+        expect(url.pathname).toBe("/cpa/v8/management/requests/api-call");
+        const body = JSON.parse(options.body!);
+        if (body.auth_index === "1") return Response.json({ status_code: 401 });
+        return Response.json({ status_code: 200, body: JSON.stringify({ models: [template] }) });
+      },
+    );
+    const accounts = await cpa.discover("0.181.0");
+    expect(accounts.filter((account) => account.failed)).toHaveLength(1);
+    expect(cpa.authenticationRejected).toBe(false);
+    const result = mergeCodex(base, client, accounts);
+    expect(result.additions).toEqual({ "codex-pro": ["gpt-example"] });
+    expect(result.general["codex-plus"]).toEqual(base["codex-plus"]);
+  }
+});

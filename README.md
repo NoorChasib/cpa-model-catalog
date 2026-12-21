@@ -1,50 +1,58 @@
 # CPA Model Catalog
 
-A self-hosted catalog for [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA). It helps you use new Claude and Codex models while you wait for CPA’s upstream catalog to catch up.
+Use new Claude and Codex models in [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) before they appear in the official catalog. This self-hosted service supplies model metadata. Your provider still controls access.
 
-## Run with Docker Compose
+## Run
 
-Run these commands from the cloned repository.
+From the cloned repository, start with Docker Compose. No API key is required.
 
 ```sh
 docker compose up -d --wait
 curl http://127.0.0.1:18317/status
 ```
 
-Compose builds the TypeScript service with Bun and runs the binary as a non-root user in a distroless container. No API key is required to start.
+Compose builds the Bun service and runs it as a non-root user. To update, run `git pull --ff-only` followed by `docker compose up -d --wait --force-recreate` so the running container picks up the new binary and overrides.
 
 ## Connect CPA
 
-In CPA’s **Model catalog sources**, set these URLs and save. Leave Devin at its default.
+In **Model catalog sources**, save these URLs. Leave Devin at its default.
 
-| Setting | URL for CPA running on the host |
+| Setting | URL when CPA runs on the host |
 | --- | --- |
 | General catalog | `http://127.0.0.1:18317/models.json` |
 | Codex catalog | `http://127.0.0.1:18317/codex_client_models.json` |
 
-If CPA runs in Docker, put both services on the same Docker network and use `http://catalog:3000` in place of `http://127.0.0.1:18317`. Keep the service on a trusted network. Its read-only endpoints have no authentication.
+**If CPA runs in Docker**, use `http://catalog:3000` as the base URL. Join CPA’s existing network with a local `compose.override.yaml`, replacing `cpa_default` with its network name.
+
+```yaml
+services:
+  catalog:
+    networks: [cpa]
+networks:
+  cpa: { external: true, name: cpa_default }
+```
+
+Run Compose again after configuration changes. Keep the endpoints on a trusted network. They are read-only and unauthenticated.
 
 ## How it works
 
-- Every two minutes, the service checks [models.dev](https://models.dev) for missing Claude models.
-- Every five minutes, it checks [CPA’s catalogs](https://github.com/router-for-me/models). Official entries replace generated ones automatically. Failed checks keep the last valid data.
-- With CPA management access, it can also discover Codex models confirmed for your subscription and ask CPA to reload changed catalogs immediately. Otherwise, CPA reloads on its own schedule.
+- Checks [models.dev](https://models.dev) every two minutes for missing Claude models and [CPA’s catalogs](https://github.com/router-for-me/models) every five minutes.
+- Keeps the last valid data during outages. Official entries automatically replace generated ones.
+- With management access, asks CPA to query Codex using your connected accounts, checks plan eligibility, and triggers a reload when either catalog changes. Discovery tracks the stable Codex version from npm.
 
-A catalog entry cannot grant access to a model.
+## Optional management access
 
-## Optional CPA management access
-
-Set these values in a private `.env` file beside `compose.yaml`. Use a CPA address reachable from the catalog container.
+Put these values in a private `.env` file, using an address reachable from the catalog container.
 
 ```dotenv
 CPA_URL=http://cpa:8317
 CPA_MANAGEMENT_KEY=your-management-key
 ```
 
-Protect this admin key and never commit it. Run `docker compose up -d --wait` again. Check `/status` for discovery and refresh results.
+CPA requires `management.allow-remote: true` for cross-container access. Restrict access to its management port and never commit the admin key. If CPA rejects it, correct the settings and recreate the service.
 
 ## Run without Docker
 
-With Bun 1.5 installed, run `bun install --frozen-lockfile` and `bun run start`. The local service listens on `127.0.0.1:3000`. Run `bun check` and `bun test` to verify changes.
+With Bun 1.5, run `bun install --frozen-lockfile` and `bun run start`. Use `http://127.0.0.1:3000` as the base URL. Verify changes with `bun check` and `bun test`.
 
 [MIT license](LICENSE)
